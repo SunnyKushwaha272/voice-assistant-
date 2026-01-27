@@ -1,1 +1,17 @@
+# Models
+vosk-model/
+
+# Runtime data
+chat_history/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Environment files
 .env
+
+# OS files
+chat_history.json
+
+college_data.json

@@ -1,14 +1,19 @@
 import pygame
 import sounddevice as sd
 import numpy as np
-import time
-import random
 import threading
-import speech_recognition as sr
-import pyttsx3
+import time
 import requests
 import os
+import asyncio
+import edge_tts
+import uuid
+import json
+from datetime import datetime
 from dotenv import load_dotenv
+from langdetect import detect
+import speech_recognition as sr
+from instant_listener import listen_instant
 
 # ==========================
 # CONFIG
@@ -17,29 +22,32 @@ WIDTH, HEIGHT = 800, 600
 SAMPLERATE = 44100
 BLOCKSIZE = 1024
 THRESHOLD = 10
-NOISE_FLOOR = 2.0
+BLINK_INTERVAL = (3, 6)  # slow random blinking
 
-SMOOTHING = 0.9
-MOUTH_SPEED = 0.02
-MOUTH_HOLD_TIME = 0.4
-CLOSE_DELAY_TIME = 0.3
+CHAT_FILE = "chat_history.json"
+VOICE_EXPIRY_SECONDS = 600
+COLLEGE_DATA_FILE = "college_data.json"
 
 # ==========================
 # GLOBAL STATE
 # ==========================
 volume = 0
-smoothed_volume = 0
-mouth_state = "closed"
-eyes_open_state = True
-thinking = False
 speaking = False
+listening_state = False
+last_interaction_time = 0
+mouth_state = "closed"
+blink_state = True
+next_blink_time = time.time() + np.random.uniform(*BLINK_INTERVAL)
+idle_state = True
 
 # ==========================
 # PYGAME SETUP
 # ==========================
 pygame.init()
+pygame.mixer.pre_init(44100, -16, 2, 512)
+pygame.mixer.init()
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
-pygame.display.set_caption("AI Talking Avatar")
+pygame.display.set_caption("Luffy AI Assistant")
 clock = pygame.time.Clock()
 
 def load_face(name):
@@ -56,147 +64,220 @@ faces = {
 }
 
 # ==========================
-# AUDIO INPUT (for animation)
+# AUDIO INPUT
 # ==========================
 def audio_callback(indata, frames, time_info, status):
     global volume
     volume = np.abs(indata).mean() * 1000
 
-stream = sd.InputStream(
-    samplerate=SAMPLERATE,
-    channels=1,
-    blocksize=BLOCKSIZE,
-    callback=audio_callback
-)
+stream = sd.InputStream(samplerate=SAMPLERATE, channels=1, blocksize=BLOCKSIZE, callback=audio_callback)
 stream.start()
 
 # ==========================
-# SPEECH + TTS
+# GOOGLE SPEECH
 # ==========================
 recognizer = sr.Recognizer()
-mic = sr.Microphone()
-
-engine = pyttsx3.init()
-engine.setProperty("rate", 165)
+microphone = sr.Microphone()
+def listen_google():
+    with microphone as source:
+        recognizer.adjust_for_ambient_noise(source, duration=0.5)
+        audio = recognizer.listen(source, timeout=5, phrase_time_limit=8)
+    try:
+        text = recognizer.recognize_google(audio, language="en-IN")
+        return text
+    except:
+        return ""
 
 # ==========================
-# GROQ FREE LLM
+# LANGUAGE DETECTION
 # ==========================
+def detect_language(text):
+    try:
+        return "hindi" if detect(text) == "hi" else "english"
+    except:
+        return "english"
 
-def call_llm_api(text):
+# ==========================
+# EDGE TTS
+# ==========================
+def get_voice(lang):
+    return "hi-IN-SwaraNeural" if lang=="hindi" else "en-IN-PrabhatNeural"
+
+async def edge_speak_async(text, lang):
+    global speaking
+    speaking = True
+    filename = f"voice_{uuid.uuid4().hex}.mp3"
+    await edge_tts.Communicate(text, get_voice(lang)).save(filename)
+    pygame.mixer.music.load(filename)
+    pygame.mixer.music.play()
+    while pygame.mixer.music.get_busy():
+        await asyncio.sleep(0.05)
+    pygame.mixer.music.unload()
+    speaking = False
+
+def speak(text, lang):
+    asyncio.run(edge_speak_async(text, lang))
+
+# ==========================
+# CHAT STORAGE
+# ==========================
+def load_chat():
+    if os.path.exists(CHAT_FILE):
+        with open(CHAT_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return []
+
+def save_chat(user_text, bot_text, lang):
+    history = load_chat()
+    history.append({
+        "time": datetime.now().isoformat(),
+        "language": lang,
+        "user": user_text,
+        "assistant": bot_text
+    })
+    with open(CHAT_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+
+# ==========================
+# COLLEGE DATA
+# ==========================
+def is_college_query(text):
+    keywords = ["college","gitanjali achievement","bootcamps","geetanjali bootcamp",
+                "gits boot camp","sih","gits sih","institute","gits","geetanjali",
+                "placement","hackathon","courses","campus","faculty","naac","rtu"]
+    text = text.lower()
+    return any(k in text for k in keywords)
+
+def load_college_data():
+    with open(COLLEGE_DATA_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+# ==========================
+# GROQ LLM / JSON RESPONSE WITH USER INPUT + OUTPUT DEBUG
+# ==========================
+import requests
+from requests.exceptions import RequestException, ReadTimeout
+
+def call_llm_api(user_text, lang):
     load_dotenv()
     API_KEY = os.getenv("GROQ_API_KEY")
-    url = "https://api.groq.com/openai/v1/chat/completions"
+    is_college = is_college_query(user_text)
+
+    if is_college:
+        college_data = load_college_data()
+        system_prompt = (
+            "You are an AI assistant for a specific college.\n"
+            "Answer ONLY using the college data below.\n"
+            "Do NOT add external information.\n"
+            "If information is missing, say you do not have that data.\n\n"
+            "Your answer must be concise and strictly between 100 to 150 words.\n\n"
+            f"{json.dumps(college_data, indent=2)}"
+        )
+    else:
+        system_prompt = (
+            "If the input is a greeting, reply with greeting only.\n"
+            "Otherwise, answer strictly between 150 and 200 words."
+        )
 
     payload = {
-        "model": "llama-3.1-8b-instant",
-        "messages": [
-            {"role": "system", "content": "You are a friendly AI assistant."},
-            {"role": "user", "content": text}
+        "model":"llama-3.1-8b-instant",
+        "max_tokens":400,
+        "messages":[
+            {"role":"system","content":system_prompt},
+            {"role":"user","content":f"Reply in {lang}: {user_text}"}
         ]
     }
 
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json"
-    }
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {API_KEY}",
+                     "Content-Type":"application/json"},
+            json=payload, timeout=30
+        )
+        r.raise_for_status()
+        reply = r.json()["choices"][0]["message"]["content"]
 
-    r = requests.post(url, json=payload, headers=headers, timeout=15)
-    return r.json()["choices"][0]["message"]["content"]
+        # Show only user input and LLM output in debug
+        print(f"[DEBUG::USER_INPUT] {user_text}")
+        print(f"[DEBUG::LLM_OUTPUT] {reply}\n")
 
-# ==========================
-# SPEAK
-# ==========================
-def speak(text):
-    global speaking
-    speaking = True
-    engine.say(text)
-    engine.runAndWait()
-    speaking = False
+        save_chat(user_text, reply, lang)
+        return reply
+    except ReadTimeout:
+        return "Sorry, my response is taking too long. Please try again."
+    except RequestException as e:
+        return "I'm having trouble reaching my server right now."
 
 # ==========================
 # VOICE LOOP
 # ==========================
 def voice_loop():
-    global thinking
-
+    global listening_state, speaking, last_interaction_time, idle_state
     while True:
-        with mic as source:
-            recognizer.adjust_for_ambient_noise(source, duration=0.4)
-            print("🎤 Listening...")
-            audio = recognizer.listen(source)
+        wake = listen_instant()
+        if "hey luffy" in wake.lower() or "hello" in wake.lower():
+            idle_state = False
+            listening_state = True
+            speak("Yes, I am listening.", "english")
+            last_interaction_time = time.time()
+            command = listen_google()
+            listening_state = False
+            if not command:
+                speak("I did not catch that.", "english")
+                idle_state = True
+                continue
+            lang = detect_language(command)
+            speaking = True
+            reply = call_llm_api(command, lang)
+            speak(reply, lang)
+            last_interaction_time = time.time()
+            speaking = False
 
-        try:
-            user_text = recognizer.recognize_google(audio)
-            print("User:", user_text)
-
-            thinking = True
-            reply = call_llm_api(user_text)
-            thinking = False
-
-            print("AI:", reply)
-            speak(reply)
-
-        except:
-            thinking = False
-
-# ==========================
-# BLINK CONTROL
-# ==========================
-next_blink = time.time() + random.uniform(2, 5)
-blink_end = 0
-
-# ==========================
-# MAIN LOOP
-# ==========================
 threading.Thread(target=voice_loop, daemon=True).start()
 
+# ==========================
+# MAIN LOOP WITH SLOW BLINK & ANIMATION STATES
+# ==========================
 running = True
-close_delay_timer = 0
-
 while running:
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
             running = False
 
-    smoothed_volume = (SMOOTHING * smoothed_volume) + ((1 - SMOOTHING) * volume)
-    now = time.time()
+    current_time = time.time()
 
-    # ---------------- MOUTH LOGIC ----------------
-    if smoothed_volume > THRESHOLD:
+    # Slow random blinking
+    if current_time > next_blink_time:
+        blink_state = not blink_state
+        next_blink_time = current_time + np.random.uniform(*BLINK_INTERVAL)
+
+    # Mouth and eyes state logic
+    if speaking:
         mouth_state = "open"
-        close_delay_timer = now + CLOSE_DELAY_TIME
-    elif NOISE_FLOOR < smoothed_volume <= THRESHOLD:
+        eyes_state = "open" if blink_state else "closed"
+    elif listening_state:
         mouth_state = "half"
-    elif now < close_delay_timer:
-        mouth_state = "open"
+        eyes_state = "open" if blink_state else "closed"
+    elif last_interaction_time and current_time - last_interaction_time < 5:
+        mouth_state = "half"
+        eyes_state = "open" if blink_state else "closed"
+    elif last_interaction_time and 5 <= current_time - last_interaction_time < 7:
+        mouth_state = "closed"
+        eyes_state = "closed"
     else:
         mouth_state = "closed"
+        eyes_state = "open" if blink_state else "closed"
+        idle_state = True
 
-    # ---------------- BLINK ----------------
-    if now >= next_blink:
-        eyes_open_state = False
-        blink_end = now + 0.15
-        next_blink = now + random.uniform(3, 6)
+    key = f"{eyes_state}_{mouth_state}"
+    face = faces.get(key, faces["closed_closed"])
 
-    if now >= blink_end:
-        eyes_open_state = True
-
-    # ---------------- FACE SELECT ----------------
-    key = (
-        ("open_" if eyes_open_state else "closed_") + mouth_state
-    )
-    face = faces[key]
-
-    # ---------------- DRAW ----------------
-    screen.fill((0, 0, 0))
-    screen.blit(face, (0, 0))
+    screen.fill((0,0,0))
+    screen.blit(face,(0,0))
     pygame.display.flip()
     clock.tick(60)
 
-# ==========================
-# CLEANUP
-# ==========================
 stream.stop()
 stream.close()
 pygame.quit()
