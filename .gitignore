@@ -12,3 +12,4 @@ __pycache__/
 chat_history.json
 
 college_data.json
+*.mp3
