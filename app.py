@@ -15,9 +15,7 @@ from langdetect import detect
 import speech_recognition as sr
 from instant_listener import listen_instant
 from desi_brain import desi_brain
-# ==========================
-# CONFIG
-# ==========================
+
 WIDTH, HEIGHT = 800, 600
 SAMPLERATE = 44100
 BLOCKSIZE = 1024
@@ -28,9 +26,6 @@ COLLEGE_DATA_FILE = "college_data.json"
 
 barge_threshold = 25
 
-# ==========================
-# GLOBAL STATE
-# ==========================
 volume = 0
 speaking = False
 listening_state = False
@@ -41,9 +36,6 @@ mouth_state = "closed"
 blink_state = True
 next_blink_time = time.time() + np.random.uniform(*BLINK_INTERVAL)
 
-# ==========================
-# PYGAME SETUP
-# ==========================
 pygame.init()
 pygame.mixer.pre_init(44100, -16, 2, 512)
 pygame.mixer.init()
@@ -145,9 +137,6 @@ faces = {
     "closed_closed": load_face("face_closed_closed"),
 }
 
-# ==========================
-# AUDIO CALLBACK (BARGE-IN)
-# ==========================
 def audio_callback(indata, frames, time_info, status):
     global volume, speaking, interrupt_flag
     volume = np.abs(indata).mean() * 1000
@@ -166,9 +155,6 @@ stream = sd.InputStream(
 )
 stream.start()
 
-# ==========================
-# GOOGLE SPEECH RECOGNITION
-# ==========================
 recognizer = sr.Recognizer()
 microphone = sr.Microphone()
 
@@ -176,8 +162,16 @@ def listen_google():
     try:
         with microphone as source:
             print("[INFO] Listening...")
-            recognizer.adjust_for_ambient_noise(source, duration=1)
-            audio = recognizer.listen(source, timeout=10, phrase_time_limit=12)
+
+            # Faster + better noise calibration
+            recognizer.adjust_for_ambient_noise(source, duration=0.4)
+
+            # Fine-tuned thresholds for Indian accent + Hinglish
+            recognizer.energy_threshold = 250
+            recognizer.pause_threshold = 0.6
+            recognizer.non_speaking_duration = 0.3
+
+            audio = recognizer.listen(source, timeout=12, phrase_time_limit=15)
 
         print("[INFO] Recognizing...")
         text = recognizer.recognize_google(audio, language="en-IN")
@@ -206,9 +200,6 @@ def listen_for_stop_word():
     except:
         return False
 
-# ==========================
-# LANGUAGE DETECTION
-# ==========================
 def detect_language(text):
     text_l = text.lower()
 
@@ -239,75 +230,99 @@ def play_audio(file_path):
     except Exception as e:
         print("Audio play error:", e)
 
-
-
-
-# ==========================
-# EDGE TTS (INTERRUPTIBLE)
-# ==========================
-def get_voice(lang):
-    voices = {
-        "hindi": "hi-IN-SwaraNeural",
-        "hinglish": "en-IN-PrabhatNeural",
-        "english": "en-IN-JennyNeural"
-    }
-    return voices.get(lang, "en-IN-JennyNeural")
-
 async def edge_speak_async(text, lang):
     global speaking, assistant_state
+
+    if not text.strip():
+        return
 
     speaking = True
     assistant_state = "speaking"
 
-    try:
-        filename = f"voice_{uuid.uuid4().hex}.mp3"
-        await edge_tts.Communicate(text, get_voice(lang)).save(filename)
+    VOICE = "hi-IN-SwaraNeural"
 
-        pygame.mixer.music.load(filename)
-        pygame.mixer.music.play()
+    for attempt in range(2):  # retry for network instability
+        try:
+            filename = f"voice_{uuid.uuid4().hex}.mp3"
 
-        while pygame.mixer.music.get_busy():
-            if listen_for_stop_word():
-                pygame.mixer.music.stop()
-                break
-            await asyncio.sleep(0.05)
+            communicate = edge_tts.Communicate(
+                text=text,
+                voice=VOICE,
+                rate="+0%",
+                volume="+0%",
+                pitch="+0Hz"
+            )
 
-        pygame.mixer.music.unload()
-        os.remove(filename)
+            await communicate.save(filename)
 
-    except Exception as e:
-        print("TTS Error:", e)
+            # Validate audio file
+            if not os.path.exists(filename) or os.path.getsize(filename) < 1500:
+                raise Exception("Empty or corrupted audio file")
+
+            pygame.mixer.music.load(filename)
+            pygame.mixer.music.play()
+
+            while pygame.mixer.music.get_busy():
+                if listen_for_stop_word():
+                    pygame.mixer.music.stop()
+                    break
+                await asyncio.sleep(0.05)
+
+            pygame.mixer.music.unload()
+            os.remove(filename)
+            break  # success → exit retry loop
+
+        except Exception as e:
+            print(f"TTS Error (attempt {attempt+1}):", e)
+            await asyncio.sleep(0.6)
 
     speaking = False
     assistant_state = "idle"
 
+def hinglish_to_hindi(text):
+    load_dotenv()
+    API_KEY = os.getenv("GROQ_API_KEY")
 
+    prompt = (
+        "Convert the following Hinglish or English sentence into simple, natural spoken Hindi "
+        "(use conversational Devanagari Hindi, not formal Sanskrit).\n\n"
+        f"Sentence: {text}\n\nHindi:"
+    )
 
-def desi_reply(text):
-    replacements = {
-        "The current time is": "Abhi time hai",
-        "Today's date is": "Aaj ki date hai",
-        "Today is": "Aaj",
-        "The current temperature in": "Abhi temperature",
-        "degree Celsius": "degree Celsius hai",
-        "with": "aur",
-        "Humidity is": "Humidity hai"
+    payload = {
+        "model": "llama-3.1-8b-instant",
+        "temperature": 0.2,
+        "max_tokens": 150,
+        "messages": [
+            {"role": "system", "content": "You are a Hindi language expert translator."},
+            {"role": "user", "content": prompt}
+        ]
     }
 
-    for k, v in replacements.items():
-        text = text.replace(k, v)
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json=payload,
+            timeout=20
+        )
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"].strip()
+    except:
+        return text
 
-    return text
 
 def speak(text, lang):
+    if speaking:
+        return
+
     threading.Thread(
         target=lambda: asyncio.run(edge_speak_async(text, lang)),
         daemon=True
     ).start()
-
-# ==========================
-# CHAT MEMORY
-# ==========================
 
 def load_chat():
     if os.path.exists(CHAT_FILE):
@@ -326,9 +341,6 @@ def save_chat(user_text, bot_text, lang):
     with open(CHAT_FILE,"w",encoding="utf-8") as f:
         json.dump(history,f,ensure_ascii=False,indent=2)
 
-# ==========================
-# COLLEGE DATA SYSTEM
-# ==========================
 def is_college_query(text):
     keywords = ["college","gitanjali","gits","placement","faculty","campus",
                 "sih","hackathon","naac","rtu","courses","bootcamp","institute"]
@@ -439,7 +451,7 @@ def voice_loop():
             assistant_state = "listening"
             listening_state = True
 
-            speak("Yes, I am listening.", "english")
+            speak("हाँ बोलिए जी, मैं सुन रही हूँ।", "hindi")
             time.sleep(0.4)
 
             # 🎙 Main Command Listening
@@ -448,28 +460,28 @@ def voice_loop():
 
             if not command:
                 assistant_state = "idle"
-                speak("I did not catch that.", "english")
+                speak("माफ़ कीजिए, ठीक से सुन नहीं पाई। ज़रा फिर से बोलिए।", "hindi")
                 continue
 
             print(f"\n[USER]: {command}")
             cmd = command.lower()
 
-            # 🔊 SOUND TRIGGER
+            
             if "alarm" in cmd:
                 play_audio("sounds/sound.mpeg")
                 continue
 
-            # 😈 DESI BRAIN (FIRST & SAFE)
+           
             casual = desi_brain(cmd)
             if casual:
                 print("[ASSISTANT]:", casual)
                 speak(casual, "hinglish")
                 continue
 
-            # 🌐 LANGUAGE DETECTION (AFTER DESI BRAIN)
+            
             lang = detect_language(command)
 
-            # ⏰ TIME
+            
             if "time" in cmd or "समय" in cmd or "time kya" in cmd:
                 if lang == "hindi":
                     reply = f"अभी समय है {get_time_hi()}"
@@ -480,7 +492,7 @@ def voice_loop():
                 speak(reply, lang)
                 continue
 
-            # 📅 DATE
+            
             if "date" in cmd or "तारीख" in cmd or "date bata" in cmd:
                 if lang == "hindi":
                     reply = f"आज की तारीख है {get_date_hi()}"
@@ -491,7 +503,7 @@ def voice_loop():
                 speak(reply, lang)
                 continue
 
-            # 🗓 DAY
+            
             if "day" in cmd or "दिन" in cmd or "kaunsa din" in cmd:
                 if lang == "hindi":
                     reply = f"आज {get_day_hi()} है"
@@ -502,25 +514,33 @@ def voice_loop():
                 speak(reply, lang)
                 continue
 
-            # 🌦 WEATHER
+            
             if "weather" in cmd or "मौसम" in cmd or "mausam" in cmd:
                 if lang == "hindi":
                     reply = get_weather_hi("Udaipur,IN")
+
                 elif lang == "hinglish":
-                    reply = hinglish_reply(get_weather("Udaipur,IN"))
+                    # Convert Hinglish → Pure Hindi for Swara TTS
+                    reply = hinglish_to_hindi(get_weather("Udaipur,IN"))
+
                 else:
-                    reply = get_weather("Udaipur,IN")
-                speak(reply, lang)
+                    # English → Hindi for Swara TTS
+                    reply = hinglish_to_hindi(get_weather("Udaipur,IN"))
+
+                speak(reply, "hindi")
                 continue
 
-            # 🧠 LLM / COLLEGE ROUTING
+
+            
             assistant_state = "thinking"
             reply = call_llm_api(command, lang)
 
+            # Convert Hinglish → Pure Hindi for Swara TTS
             if lang == "hinglish":
-                reply = desi_reply(reply)
+                reply = hinglish_to_hindi(reply)
 
-            speak(reply, lang)
+            speak(reply, "hindi")
+
 
 threading.Thread(target=voice_loop, daemon=True).start()
 
