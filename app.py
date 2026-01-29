@@ -233,48 +233,33 @@ def play_audio(file_path):
 async def edge_speak_async(text, lang):
     global speaking, assistant_state
 
-    if not text.strip():
-        return
-
     speaking = True
     assistant_state = "speaking"
 
-    VOICE = "hi-IN-SwaraNeural"
+    VOICES = ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"]
 
-    for attempt in range(2):  # retry for network instability
+    for voice in VOICES:
         try:
             filename = f"voice_{uuid.uuid4().hex}.mp3"
 
-            communicate = edge_tts.Communicate(
-                text=text,
-                voice=VOICE,
-                rate="+0%",
-                volume="+0%",
-                pitch="+0Hz"
-            )
-
+            communicate = edge_tts.Communicate(text=text, voice=voice)
             await communicate.save(filename)
 
-            # Validate audio file
-            if not os.path.exists(filename) or os.path.getsize(filename) < 1500:
-                raise Exception("Empty or corrupted audio file")
+            if not os.path.exists(filename) or os.path.getsize(filename) < 1200:
+                continue
 
             pygame.mixer.music.load(filename)
             pygame.mixer.music.play()
 
             while pygame.mixer.music.get_busy():
-                if listen_for_stop_word():
-                    pygame.mixer.music.stop()
-                    break
                 await asyncio.sleep(0.05)
 
             pygame.mixer.music.unload()
             os.remove(filename)
-            break  # success → exit retry loop
+            break
 
         except Exception as e:
-            print(f"TTS Error (attempt {attempt+1}):", e)
-            await asyncio.sleep(0.6)
+            print("TTS fallback triggered:", e)
 
     speaking = False
     assistant_state = "idle"
@@ -313,6 +298,25 @@ def hinglish_to_hindi(text):
         return r.json()["choices"][0]["message"]["content"].strip()
     except:
         return text
+def search_college_data(query, data):
+    
+    results = []
+
+    def recurse(obj, path=""):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                recurse(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for i in obj:
+                recurse(i, path)
+        else:
+            if isinstance(obj, str):
+                if any(word in obj.lower() for word in query.lower().split()):
+                    results.append({path: obj})
+
+    recurse(data)
+
+    return results[:12]  # limit context size
 
 
 def speak(text, lang):
@@ -327,7 +331,17 @@ def speak(text, lang):
 def load_chat():
     if os.path.exists(CHAT_FILE):
         with open(CHAT_FILE,"r",encoding="utf-8") as f:
-            return json.load(f)
+            history = json.load(f)
+
+        # keep only last 1 day
+        cutoff = time.time() - 86400
+        history = [
+            h for h in history
+            if datetime.fromisoformat(h["time"]).timestamp() > cutoff
+        ]
+
+        return history[-20:]  # max last 40 chats
+
     return []
 
 def save_chat(user_text, bot_text, lang):
@@ -342,8 +356,13 @@ def save_chat(user_text, bot_text, lang):
         json.dump(history,f,ensure_ascii=False,indent=2)
 
 def is_college_query(text):
-    keywords = ["college","gitanjali","gits","placement","faculty","campus",
-                "sih","hackathon","naac","rtu","courses","bootcamp","institute"]
+    keywords = [
+        "college", "gitanjali", "geetanjali", "gits",
+        "institute", "campus", "placement", "faculty",
+        "hod", "director", "chairman", "courses",
+        "branch", "department", "sih", "hackathon",
+        "naac", "nba", "rtu"
+    ]
     text = text.lower()
     return any(k in text for k in keywords)
 
@@ -386,23 +405,33 @@ def call_llm_api(user_text, lang):
     # ---- College Mode ----
     if is_college_query(user_text):
         college_data = load_college_data()
+        # If generic college intro query → send college_profile directly
+        if any(k in user_text.lower() for k in ["gitanjali", "geetanjali", "gits", "college", "institute"]):
+            filtered_data = {
+                "college_profile": college_data.get("college_profile", {}),
+                "rankings_and_awards": college_data.get("rankings_and_awards", []),
+                "academic_programs": college_data.get("academic_programs", {})
+            }
+        else:
+            filtered_data = search_college_data(user_text, college_data)
+
         system_prompt = (
             "You are a highly accurate college AI assistant.\n"
-            "Answer ONLY using the college data provided below.\n"
-            "Do NOT add external or assumed information.\n"
-            "If answer is not found in the data, say:\n"
+            "Answer ONLY using the data provided below.\n"
+            "If answer not found, say:\n"
             "'Is question ka data mere paas available nahi hai.'\n\n"
-            f"{json.dumps(college_data, indent=2)}"
+            f"{json.dumps(filtered_data, indent=2)}"
         )
     else:
         system_prompt = (
-            "You are a smart Indian voice assistant.\n"
-            "Always respond in friendly, natural, conversational tone.\n"
-            "Never sound robotic or formal.\n"
-            "Keep answers short, clear and speakable.\n"
+            "You are a friendly Indian voice assistant.\n"
+            "Always talk like a real human.\n"
+            "Use short, emotional, friendly responses.\n"
+            "Never sound robotic.\n"
+            "Use natural Hinglish or simple Hindi.\n"
+            "Speak like a helpful friend, not a machine.\n"
             f"{lang_prompt}"
         )
-
 
     payload = {
         "model": "llama-3.1-8b-instant",
@@ -438,11 +467,8 @@ def call_llm_api(user_text, lang):
 
 def voice_loop():
     global assistant_state, listening_state
-
     while True:
         assistant_state = "idle"
-
-        # 🎯 Wake Word Listening
         wake = listen_instant()
         if not wake:
             continue
@@ -453,8 +479,7 @@ def voice_loop():
 
             speak("हाँ बोलिए जी, मैं सुन रही हूँ।", "hindi")
             time.sleep(0.4)
-
-            # 🎙 Main Command Listening
+           
             command = listen_google()
             listening_state = False
 
@@ -465,77 +490,43 @@ def voice_loop():
 
             print(f"\n[USER]: {command}")
             cmd = command.lower()
-
-            
+           
             if "alarm" in cmd:
                 play_audio("sounds/sound.mpeg")
                 continue
-
-           
+            
             casual = desi_brain(cmd)
+            
             if casual:
                 print("[ASSISTANT]:", casual)
-                speak(casual, "hinglish")
+                casual_hi = hinglish_to_hindi(casual)
+                speak(casual_hi, "hindi")
                 continue
-
-            
             lang = detect_language(command)
 
-            
             if "time" in cmd or "समय" in cmd or "time kya" in cmd:
-                if lang == "hindi":
-                    reply = f"अभी समय है {get_time_hi()}"
-                elif lang == "hinglish":
-                    reply = f"Abhi time hai {get_time()}"
-                else:
-                    reply = f"The current time is {get_time()}"
-                speak(reply, lang)
-                continue
-
-            
-            if "date" in cmd or "तारीख" in cmd or "date bata" in cmd:
-                if lang == "hindi":
-                    reply = f"आज की तारीख है {get_date_hi()}"
-                elif lang == "hinglish":
-                    reply = f"Aaj ki date hai {get_date()}"
-                else:
-                    reply = f"Today's date is {get_date()}"
-                speak(reply, lang)
-                continue
-
-            
-            if "day" in cmd or "दिन" in cmd or "kaunsa din" in cmd:
-                if lang == "hindi":
-                    reply = f"आज {get_day_hi()} है"
-                elif lang == "hinglish":
-                    reply = f"Aaj {get_day_hi()} hai"
-                else:
-                    reply = f"Today is {get_day()}"
-                speak(reply, lang)
-                continue
-
-            
-            if "weather" in cmd or "मौसम" in cmd or "mausam" in cmd:
-                if lang == "hindi":
-                    reply = get_weather_hi("Udaipur,IN")
-
-                elif lang == "hinglish":
-                    # Convert Hinglish → Pure Hindi for Swara TTS
-                    reply = hinglish_to_hindi(get_weather("Udaipur,IN"))
-
-                else:
-                    # English → Hindi for Swara TTS
-                    reply = hinglish_to_hindi(get_weather("Udaipur,IN"))
-
+                reply = f"अभी समय है {get_time_hi()}"
                 speak(reply, "hindi")
                 continue
 
+            if "date" in cmd or "तारीख" in cmd or "date bata" in cmd:
+                reply = f"आज की तारीख है {get_date_hi()}"
+                speak(reply, "hindi")
+                continue
 
+            if "day" in cmd or "दिन" in cmd or "kaunsa din" in cmd:
+                reply = f"आज {get_day_hi()} है"
+                speak(reply, "hindi")
+                continue
+
+            if "weather" in cmd or "मौसम" in cmd or "mausam" in cmd:
+                reply = get_weather_hi("Udaipur,IN")
+                speak(reply, "hindi")
+                continue
             
             assistant_state = "thinking"
             reply = call_llm_api(command, lang)
 
-            # Convert Hinglish → Pure Hindi for Swara TTS
             if lang == "hinglish":
                 reply = hinglish_to_hindi(reply)
 
